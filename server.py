@@ -29,7 +29,8 @@ TARGETS = [
     ('Lidarr', 'https://rlukenbaugh.spider.usbx.me/lidarr/', 'Media'),
 ]
 state_lock = threading.Lock()
-current = {'checked_at': None, 'checks': [], 'error': None}
+current = {'checked_at': None, 'checks': [], 'error': None,
+           'capabilities': [], 'capabilities_checked_at': None}
 
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -107,9 +108,71 @@ def peers():
         run = subprocess.run(['tailscale', 'status', '--json'], capture_output=True, text=True, timeout=4, check=True)
         entries = json.loads(run.stdout).get('Peer', {}).values()
         found = {p.get('DNSName', '').split('.')[0].lower(): p for p in entries}
-        return [dict(name=label, online=found.get(host, {}).get('Online', False)) for host, label in wanted.items()]
+        return [dict(name=label, online=found.get(host, {}).get('Online'),
+                     address=next(iter(found.get(host, {}).get('TailscaleIPs', [])), None))
+                for host, label in wanted.items()]
     except Exception:
         return [dict(name=label, online=None) for label in wanted.values()]
+
+def ai_service(address, kind):
+    """Read model inventory only; never load a model or submit a prompt."""
+    port, path, key, field = (11434, '/api/tags', 'models', 'name') if kind == 'Ollama' else (1234, '/v1/models', 'data', 'id')
+    result = dict(name=kind, status='unreachable', models=[], model_count=0)
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with opener.open(f'http://{address}:{port}{path}', timeout=3) as response:
+            raw = response.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise ValueError('Model inventory too large')
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or not isinstance(payload.get(key), list):
+            raise ValueError('Unexpected API response')
+        models = [m[field][:200] for m in payload[key] if isinstance(m, dict) and isinstance(m.get(field), str)]
+        if len(models) != len(payload[key]):
+            raise ValueError('Unexpected model inventory')
+        result.update(status='models_available' if models else 'api_available', models=models[:8], model_count=len(models))
+    except urllib.error.HTTPError as exc:
+        result['status'] = 'protected' if exc.code in (401, 403) else 'unexpected'
+        exc.close()
+    except (ValueError, TypeError):
+        result['status'] = 'unexpected'
+    except Exception:
+        pass
+    return result
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def capability_snapshot(devices):
+    cards = [dict(name='Ubuntu VPS', online=True,
+                  tasks=['Dashboard and website monitoring: running', 'Scheduled dashboard checks: running', 'Remote job dispatch: needs setup'], services=[])]
+    work = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for device in devices:
+            card = dict(name=device['name'], online=device['online'], services=[], tasks=[
+                ('Windows application jobs' if device['name'] == 'ASUS Windows PC' else 'Mac application and media jobs') + ': needs setup',
+                'Remote job execution: needs setup'])
+            cards.append(card)
+            for kind in ('Ollama', 'LM Studio'):
+                if device['online'] is True and device.get('address'):
+                    work.append((card, pool.submit(ai_service, device['address'], kind)))
+                else:
+                    card['services'].append(dict(name=kind, status='offline' if device['online'] is False else 'unknown', models=[], model_count=0))
+        for card, future in work:
+            card['services'].append(future.result())
+    return cards
+
+def capability_monitor():
+    while True:
+        try:
+            cards = capability_snapshot(peers())
+            with state_lock:
+                current.update(capabilities=cards, capabilities_checked_at=now())
+        except Exception:
+            # Leave the prior timestamp intact so the UI can flag stale data.
+            pass
+        time.sleep(60)
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -144,6 +207,7 @@ def main():
     with connect():
         pass
     threading.Thread(target=monitor, daemon=True).start()
+    threading.Thread(target=capability_monitor, daemon=True).start()
     ThreadingHTTPServer((os.environ.get('DASHBOARD_BIND', '127.0.0.1'), int(os.environ.get('PORT', 8787))), Handler).serve_forever()
 
 if __name__ == '__main__':
