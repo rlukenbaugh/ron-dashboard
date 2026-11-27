@@ -1,0 +1,25 @@
+[Unit]
+Description=Ron's private personal dashboard
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ronadmin
+Group=ronadmin
+WorkingDirectory=/opt/ron-dashboard
+Environment=DASHBOARD_BIND=100.101.105.109
+Environment=DASHBOARD_DATA=/var/lib/ron-dashboard
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/ron-dashboard/server.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ron-dashboard
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
